@@ -244,13 +244,15 @@ def evaluate(opt):
     print(("&{: 8.3f}  " * 7).format(*mean_errors.tolist()) + "\\\\")
 
     if opt.eval_uncert:
-    
+
         # compute mean uncertainty metrics and print
-	    for m in uncertainty_metrics:
-		    aucs[m] = np.array(aucs[m]).mean(0)
-            print("\n  " + ("{:>8} | " * 6).format("abs_rel", "", "rmse", "", "a1", ""))
-	    print("  " + ("{:>8} | " * 6).format("AUSE", "AURG", "AUSE", "AURG", "AUSE", "AURG"))
-	    print(("&{:8.3f}  " * 6).format(*aucs["abs_rel"].tolist()+aucs["rmse"].tolist()+aucs["a1"].tolist()) + "\\\\")
+        for m in uncertainty_metrics:
+            aucs[m] = np.array(aucs[m]).mean(0)
+        print("\n  " + ("{:>8} | " * 6).format("abs_rel", "", "rmse", "", "a1", ""))
+        print("  " + ("{:>8} | " * 6).format("AUSE", "AURG", "AUSE", "AURG", "AUSE", "AURG"))
+        print(("&{:8.3f}  " * 6).format(
+            *aucs["abs_rel"].tolist() + aucs["rmse"].tolist() + aucs["a1"].tolist()
+        ) + "\\\\")
 
     # see you next time!
     print("\n-> Done!")

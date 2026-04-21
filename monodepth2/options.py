@@ -45,7 +45,8 @@ class MonodepthOptions(object):
                                  type=str,
                                  help="dataset to train on",
                                  default="kitti",
-                                 choices=["kitti", "kitti_odom", "kitti_depth", "kitti_test"])
+                                 choices=["kitti", "kitti_odom", "kitti_depth", "kitti_test",
+                                          "booster"])
         self.parser.add_argument("--png",
                                  help="if set, trains from raw KITTI png files (instead of jpgs)",
                                  action="store_true")
@@ -100,6 +101,21 @@ class MonodepthOptions(object):
                                  type=int,
                                  help="step size of the scheduler",
                                  default=15)
+
+        # UNCERTAINTY options
+        self.parser.add_argument("--use_uncertainty",
+                                 help="if set, trains with a Poggi-style per-pixel predictive "
+                                      "uncertainty head using the NLL loss formulation. "
+                                      "Adds an uncertconv branch to the depth decoder and "
+                                      "weights reprojection errors by exp(-log_var).",
+                                 action="store_true")
+        self.parser.add_argument("--uncertainty_warmup_epochs",
+                                 type=int,
+                                 help="number of epochs to train with the standard photometric "
+                                      "loss before activating the NLL uncertainty weighting. "
+                                      "A warm-up prevents the uncertainty head from collapsing "
+                                      "to maximum uncertainty in early training.",
+                                 default=0)
 
         # ABLATION options
         self.parser.add_argument("--v1_multiscale",

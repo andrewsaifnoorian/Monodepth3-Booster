@@ -10,6 +10,7 @@ import numpy as np
 import time
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader
@@ -23,7 +24,6 @@ from layers import *
 
 import datasets
 import networks
-from IPython import embed
 
 
 class Trainer:
@@ -56,8 +56,14 @@ class Trainer:
         self.models["encoder"].to(self.device)
         self.parameters_to_train += list(self.models["encoder"].parameters())
 
-        self.models["depth"] = networks.DepthDecoder(
-            self.models["encoder"].num_ch_enc, self.opt.scales)
+        # Use DepthUncertaintyDecoder when --use_uncertainty is set so that the
+        # per-pixel log-variance head participates in back-propagation.
+        if self.opt.use_uncertainty:
+            self.models["depth"] = networks.DepthUncertaintyDecoder(
+                self.models["encoder"].num_ch_enc, self.opt.scales)
+        else:
+            self.models["depth"] = networks.DepthDecoder(
+                self.models["encoder"].num_ch_enc, self.opt.scales)
         self.models["depth"].to(self.device)
         self.parameters_to_train += list(self.models["depth"].parameters())
 
@@ -103,16 +109,25 @@ class Trainer:
         self.model_lr_scheduler = optim.lr_scheduler.StepLR(
             self.model_optimizer, self.opt.scheduler_step_size, 0.1)
 
+        # Automatic Mixed Precision (AMP) scaler — no-ops gracefully on CPU or
+        # when CUDA is unavailable, so it is always safe to enable.
+        self.scaler = torch.cuda.amp.GradScaler(enabled=not self.opt.no_cuda)
+
         if self.opt.load_weights_folder is not None:
             self.load_model()
 
         print("Training model named:\n  ", self.opt.model_name)
         print("Models and tensorboard events files are saved to:\n  ", self.opt.log_dir)
         print("Training is using:\n  ", self.device)
+        if self.opt.use_uncertainty:
+            print("Uncertainty training: NLL loss enabled"
+                  " (warmup={} epochs)".format(self.opt.uncertainty_warmup_epochs))
 
         # data
-        datasets_dict = {"kitti": datasets.KITTIRAWDataset,
-                         "kitti_odom": datasets.KITTIOdomDataset}
+        datasets_dict = {
+            "kitti": datasets.KITTIRAWDataset,
+            "kitti_odom": datasets.KITTIOdomDataset,
+        }
         self.dataset = datasets_dict[self.opt.dataset]
 
         fpath = os.path.join(os.path.dirname(__file__), "splits", self.opt.split, "{}_files.txt")
@@ -129,13 +144,15 @@ class Trainer:
             self.opt.frame_ids, 4, is_train=True, img_ext=img_ext)
         self.train_loader = DataLoader(
             train_dataset, self.opt.batch_size, True,
-            num_workers=self.opt.num_workers, pin_memory=True, drop_last=True)
+            num_workers=self.opt.num_workers, pin_memory=True, drop_last=True,
+            prefetch_factor=2)
         val_dataset = self.dataset(
             self.opt.data_path, val_filenames, self.opt.height, self.opt.width,
             self.opt.frame_ids, 4, is_train=False, img_ext=img_ext)
         self.val_loader = DataLoader(
             val_dataset, self.opt.batch_size, True,
-            num_workers=self.opt.num_workers, pin_memory=True, drop_last=True)
+            num_workers=self.opt.num_workers, pin_memory=True, drop_last=True,
+            prefetch_factor=2)
         self.val_iter = iter(self.val_loader)
 
         self.writers = {}
@@ -167,21 +184,26 @@ class Trainer:
 
         self.save_opts()
 
+    # ------------------------------------------------------------------
+    # Train / eval mode helpers
+    # ------------------------------------------------------------------
+
     def set_train(self):
-        """Convert all models to training mode
-        """
+        """Convert all models to training mode."""
         for m in self.models.values():
             m.train()
 
     def set_eval(self):
-        """Convert all models to testing/evaluation mode
-        """
+        """Convert all models to eval/testing mode."""
         for m in self.models.values():
             m.eval()
 
+    # ------------------------------------------------------------------
+    # Training loop
+    # ------------------------------------------------------------------
+
     def train(self):
-        """Run the entire training pipeline
-        """
+        """Run the entire training pipeline."""
         self.epoch = 0
         self.step = 0
         self.start_time = time.time()
@@ -191,8 +213,7 @@ class Trainer:
                 self.save_model()
 
     def run_epoch(self):
-        """Run a single epoch of training and validation
-        """
+        """Run a single epoch of training and validation."""
         self.model_lr_scheduler.step()
 
         print("Training")
@@ -202,11 +223,14 @@ class Trainer:
 
             before_op_time = time.time()
 
-            outputs, losses = self.process_batch(inputs)
+            # AMP autocast wraps both the forward pass and loss computation
+            with torch.cuda.amp.autocast(enabled=not self.opt.no_cuda):
+                outputs, losses = self.process_batch(inputs)
 
             self.model_optimizer.zero_grad()
-            losses["loss"].backward()
-            self.model_optimizer.step()
+            self.scaler.scale(losses["loss"]).backward()
+            self.scaler.step(self.model_optimizer)
+            self.scaler.update()
 
             duration = time.time() - before_op_time
 
@@ -226,8 +250,7 @@ class Trainer:
             self.step += 1
 
     def process_batch(self, inputs):
-        """Pass a minibatch through the network and generate images and losses
-        """
+        """Pass a minibatch through the network and generate images and losses."""
         for key, ipt in inputs.items():
             inputs[key] = ipt.to(self.device)
 
@@ -260,8 +283,7 @@ class Trainer:
         return outputs, losses
 
     def predict_poses(self, inputs, features):
-        """Predict poses between input frames for monocular sequences.
-        """
+        """Predict poses between input frames for monocular sequences."""
         outputs = {}
         if self.num_pose_frames == 2:
             # In this setting, we compute the pose to each source frame via a
@@ -318,14 +340,13 @@ class Trainer:
         return outputs
 
     def val(self):
-        """Validate the model on a single minibatch
-        """
+        """Validate the model on a single minibatch."""
         self.set_eval()
         try:
-            inputs = self.val_iter.next()
+            inputs = next(self.val_iter)
         except StopIteration:
             self.val_iter = iter(self.val_loader)
-            inputs = self.val_iter.next()
+            inputs = next(self.val_iter)
 
         with torch.no_grad():
             outputs, losses = self.process_batch(inputs)
@@ -391,8 +412,7 @@ class Trainer:
                         inputs[("color", frame_id, source_scale)]
 
     def compute_reprojection_loss(self, pred, target):
-        """Computes reprojection loss between a batch of predicted and target images
-        """
+        """Compute reprojection loss between a batch of predicted and target images."""
         abs_diff = torch.abs(target - pred)
         l1_loss = abs_diff.mean(1, True)
 
@@ -404,11 +424,51 @@ class Trainer:
 
         return reprojection_loss
 
+    def apply_uncertainty_weighting(self, reprojection_error, log_var):
+        """Weight the photometric error with predicted per-pixel uncertainty.
+
+        Implements the NLL loss from Poggi et al. (CVPR 2020):
+
+            L = rho(error) * exp(-log_var) / 2  +  0.5 * log_var
+
+        where:
+          - rho(error)  is the per-pixel photometric reprojection error
+          - log_var     is the decoder's predicted log(sigma^2), already
+                        clamped to [-10, 10] in the decoder forward pass
+
+        Intuition: high uncertainty (large log_var) → small exp(-log_var) →
+        the noisy pixel contributes less to the gradient, while the 0.5*log_var
+        regularisation term penalises runaway uncertainty predictions.
+
+        Args:
+            reprojection_error: [B, H, W] per-pixel minimum reprojection error
+                                (output of the automasking / min operation).
+            log_var:            [B, 1, H, W] log-variance from the uncertainty head.
+
+        Returns:
+            Scalar mean loss.
+        """
+        # Squeeze channel dim so shapes match for element-wise multiply
+        log_var = log_var.squeeze(1)  # [B, H, W]
+        weighted = reprojection_error * torch.exp(-log_var) / 2.0 + 0.5 * log_var
+        return weighted.mean()
+
     def compute_losses(self, inputs, outputs):
-        """Compute the reprojection and smoothness losses for a minibatch
+        """Compute the reprojection and smoothness losses for a minibatch.
+
+        When --use_uncertainty is active and the warm-up phase is complete,
+        the per-pixel reprojection error is weighted by the predicted
+        log-variance using the NLL formulation, which down-weights specular,
+        reflective, and textureless regions.
         """
         losses = {}
         total_loss = 0
+
+        # Determine whether to apply NLL uncertainty weighting this epoch
+        use_nll = (
+            self.opt.use_uncertainty
+            and self.epoch >= self.opt.uncertainty_warmup_epochs
+        )
 
         for scale in self.opt.scales:
             loss = 0
@@ -473,7 +533,7 @@ class Trainer:
                 combined = reprojection_loss
 
             if combined.shape[1] == 1:
-                to_optimise = combined
+                to_optimise = combined.squeeze(1)
             else:
                 to_optimise, idxs = torch.min(combined, dim=1)
 
@@ -481,7 +541,17 @@ class Trainer:
                 outputs["identity_selection/{}".format(scale)] = (
                     idxs > identity_reprojection_loss.shape[1] - 1).float()
 
-            loss += to_optimise.mean()
+            if use_nll:
+                # NLL uncertainty-weighted photometric loss.
+                # Upsample uncertainty map to match reprojection resolution.
+                log_var = outputs[("uncert", scale)]
+                if not self.opt.v1_multiscale:
+                    log_var = F.interpolate(
+                        log_var, [self.opt.height, self.opt.width],
+                        mode="bilinear", align_corners=False)
+                loss += self.apply_uncertainty_weighting(to_optimise, log_var)
+            else:
+                loss += to_optimise.mean()
 
             mean_disp = disp.mean(2, True).mean(3, True)
             norm_disp = disp / (mean_disp + 1e-7)
@@ -496,10 +566,10 @@ class Trainer:
         return losses
 
     def compute_depth_losses(self, inputs, outputs, losses):
-        """Compute depth metrics, to allow monitoring during training
+        """Compute depth metrics, to allow monitoring during training.
 
         This isn't particularly accurate as it averages over the entire batch,
-        so is only used to give an indication of validation performance
+        so is only used to give an indication of validation performance.
         """
         depth_pred = outputs[("depth", 0, 0)]
         depth_pred = torch.clamp(F.interpolate(
@@ -525,26 +595,28 @@ class Trainer:
         for i, metric in enumerate(self.depth_metric_names):
             losses[metric] = np.array(depth_errors[i].cpu())
 
+    # ------------------------------------------------------------------
+    # Logging
+    # ------------------------------------------------------------------
+
     def log_time(self, batch_idx, duration, loss):
-        """Print a logging statement to the terminal
-        """
+        """Print a logging statement to the terminal."""
         samples_per_sec = self.opt.batch_size / duration
         time_sofar = time.time() - self.start_time
         training_time_left = (
             self.num_total_steps / self.step - 1.0) * time_sofar if self.step > 0 else 0
-        print_string = "epoch {:>3} | batch {:>6} | examples/s: {:5.1f}" + \
-            " | loss: {:.5f} | time elapsed: {} | time left: {}"
+        print_string = ("epoch {:>3} | batch {:>6} | examples/s: {:5.1f}"
+                        " | loss: {:.5f} | time elapsed: {} | time left: {}")
         print(print_string.format(self.epoch, batch_idx, samples_per_sec, loss,
                                   sec_to_hm_str(time_sofar), sec_to_hm_str(training_time_left)))
 
     def log(self, mode, inputs, outputs, losses):
-        """Write an event to the tensorboard events file
-        """
+        """Write an event to the tensorboard events file."""
         writer = self.writers[mode]
         for l, v in losses.items():
             writer.add_scalar("{}".format(l), v, self.step)
 
-        for j in range(min(4, self.opt.batch_size)):  # write a maxmimum of four images
+        for j in range(min(4, self.opt.batch_size)):  # write a maximum of four images
             for s in self.opt.scales:
                 for frame_id in self.opt.frame_ids:
                     writer.add_image(
@@ -559,6 +631,16 @@ class Trainer:
                     "disp_{}/{}".format(s, j),
                     normalize_image(outputs[("disp", s)][j]), self.step)
 
+                # Log per-pixel sigma (std dev) maps when uncertainty training is on.
+                # Visualising sigma = exp(log_var / 2) rather than log_var directly
+                # because sigma is in the same unit as depth error — easier to interpret.
+                if self.opt.use_uncertainty and ("uncert", s) in outputs:
+                    log_var = outputs[("uncert", s)][j]   # [1, H, W]
+                    sigma = torch.exp(0.5 * log_var)       # sigma = sqrt(variance)
+                    writer.add_image(
+                        "sigma_{}/{}".format(s, j),
+                        normalize_image(sigma), self.step)
+
                 if self.opt.predictive_mask:
                     for f_idx, frame_id in enumerate(self.opt.frame_ids[1:]):
                         writer.add_image(
@@ -571,9 +653,12 @@ class Trainer:
                         "automask_{}/{}".format(s, j),
                         outputs["identity_selection/{}".format(s)][j][None, ...], self.step)
 
+    # ------------------------------------------------------------------
+    # Checkpointing
+    # ------------------------------------------------------------------
+
     def save_opts(self):
-        """Save options to disk so we know what we ran this experiment with
-        """
+        """Save options to disk so we know what we ran this experiment with."""
         models_dir = os.path.join(self.log_path, "models")
         if not os.path.exists(models_dir):
             os.makedirs(models_dir)
@@ -583,8 +668,7 @@ class Trainer:
             json.dump(to_save, f, indent=2)
 
     def save_model(self):
-        """Save model weights to disk
-        """
+        """Save model weights to disk."""
         save_folder = os.path.join(self.log_path, "models", "weights_{}".format(self.epoch))
         if not os.path.exists(save_folder):
             os.makedirs(save_folder)
@@ -603,8 +687,7 @@ class Trainer:
         torch.save(self.model_optimizer.state_dict(), save_path)
 
     def load_model(self):
-        """Load model(s) from disk
-        """
+        """Load model(s) from disk."""
         self.opt.load_weights_folder = os.path.expanduser(self.opt.load_weights_folder)
 
         assert os.path.isdir(self.opt.load_weights_folder), \
