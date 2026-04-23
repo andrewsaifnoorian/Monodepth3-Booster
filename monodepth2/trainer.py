@@ -127,6 +127,7 @@ class Trainer:
         datasets_dict = {
             "kitti": datasets.KITTIRAWDataset,
             "kitti_odom": datasets.KITTIOdomDataset,
+            "booster": datasets.BoosterDataset,
         }
         self.dataset = datasets_dict[self.opt.dataset]
 
