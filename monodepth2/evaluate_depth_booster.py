@@ -95,6 +95,14 @@ def parse_args():
         action="store_true",
         help="Set if the model was trained with --use_uncertainty (loads uncertainty head weights)",
     )
+    parser.add_argument(
+        "--mc_dropout_samples",
+        type=int,
+        default=0,
+        help="If > 1, use MC Dropout uncertainty: run N forward passes with dropout active "
+             "and use the variance of disparity predictions as uncertainty. Works with any "
+             "pretrained weights — no uncertainty training required.",
+    )
     parser.add_argument("--save_pred_disps", action="store_true")
     parser.add_argument("--pred_disps_out", type=str, default=None)
     parser.add_argument("--metrics_out", type=str, default=None)
@@ -179,20 +187,33 @@ def main():
         drop_last=False,
     )
 
+    use_mc_dropout = opt.mc_dropout_samples > 1
+
     encoder = networks.ResnetEncoder(opt.num_layers, False)
-    if opt.use_uncertainty:
-        depth_decoder = networks.DepthUncertaintyDecoder(encoder.num_ch_enc)
+    if opt.use_uncertainty or use_mc_dropout:
+        depth_decoder = networks.DepthUncertaintyDecoder(
+            encoder.num_ch_enc, dropout=use_mc_dropout
+        )
     else:
         depth_decoder = networks.DepthDecoder(encoder.num_ch_enc)
 
     model_dict = encoder.state_dict()
     encoder.load_state_dict({k: v for k, v in encoder_dict.items() if k in model_dict})
-    depth_decoder.load_state_dict(torch.load(decoder_path, map_location=device))
+    pretrained_decoder = torch.load(decoder_path, map_location=device)
+    depth_decoder.load_state_dict(
+        {k: v for k, v in pretrained_decoder.items() if k in depth_decoder.state_dict()},
+        strict=False,
+    )
 
     encoder.to(device)
     depth_decoder.to(device)
     encoder.eval()
-    depth_decoder.eval()
+    # MC Dropout: keep decoder in train() so dropout stays active across passes
+    if use_mc_dropout:
+        depth_decoder.train()
+        print(f"-> MC Dropout uncertainty: {opt.mc_dropout_samples} samples, p=0.2")
+    else:
+        depth_decoder.eval()
 
     print("-> Evaluating Booster with input size {}x{}".format(eval_width, eval_height))
     if opt.eval_mono:
@@ -214,7 +235,18 @@ def main():
             frame_indices = data["frame_index"].numpy()
             sides = data["side"]
 
-            if opt.post_process:
+            if use_mc_dropout:
+                features = encoder(image)
+                samples = torch.stack(
+                    [depth_decoder(features)[("disp", 0)]
+                     for _ in range(opt.mc_dropout_samples)], dim=0
+                )  # [N, B, 1, H, W]
+                mean_disp_t = samples.mean(0)
+                mc_var = samples.var(0)  # [B, 1, H, W] — uncertainty proxy
+                pred_disp, _ = disp_to_depth(mean_disp_t, opt.min_depth, opt.max_depth)
+                pred_disp = pred_disp.cpu()[:, 0].numpy()
+                mc_var_np = mc_var.cpu()[:, 0].numpy()
+            elif opt.post_process:
                 image_pp = torch.cat((image, torch.flip(image, [3])), 0)
                 output = depth_decoder(encoder(image_pp))
                 pred_disp, _ = disp_to_depth(

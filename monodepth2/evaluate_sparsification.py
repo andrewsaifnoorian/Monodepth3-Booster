@@ -85,6 +85,13 @@ def parse_args():
         "--metrics_out", type=str, default=None,
         help="If set, save AUSE/AURG as JSON to this path"
     )
+    parser.add_argument(
+        "--mc_dropout_samples",
+        type=int,
+        default=0,
+        help="If > 1, use MC Dropout: run N forward passes and use variance as uncertainty. "
+             "Works with any pretrained weights — no uncertainty training required.",
+    )
     args = parser.parse_args()
     if args.gt_data_path is None:
         args.gt_data_path = args.data_path
@@ -225,15 +232,27 @@ def main():
         drop_last=False,
     )
 
+    use_mc_dropout = args.mc_dropout_samples > 1
+
     encoder = networks.ResnetEncoder(args.num_layers, False)
-    depth_decoder = networks.DepthUncertaintyDecoder(encoder.num_ch_enc)
+    depth_decoder = networks.DepthUncertaintyDecoder(
+        encoder.num_ch_enc, dropout=use_mc_dropout
+    )
 
     model_dict = encoder.state_dict()
     encoder.load_state_dict({k: v for k, v in encoder_dict.items() if k in model_dict})
-    depth_decoder.load_state_dict(torch.load(decoder_path, map_location=device))
+    pretrained_decoder = torch.load(decoder_path, map_location=device)
+    depth_decoder.load_state_dict(
+        {k: v for k, v in pretrained_decoder.items() if k in depth_decoder.state_dict()},
+        strict=False,
+    )
 
     encoder.to(device).eval()
-    depth_decoder.to(device).eval()
+    if use_mc_dropout:
+        depth_decoder.to(device).train()  # keep dropout active
+        print(f"-> MC Dropout: {args.mc_dropout_samples} samples, p=0.2")
+    else:
+        depth_decoder.to(device).eval()
 
     error_fn = _ERROR_FN[args.error_metric]
     fractions = np.linspace(0, 0.95, args.n_steps)
@@ -253,27 +272,37 @@ def main():
             fx       = float(data["fx"].numpy()[0])
             baseline = float(data["baseline"].numpy()[0])
 
-            outputs = depth_decoder(encoder(image))
+            features = encoder(image)
 
-            # --- depth prediction ---
-            pred_disp, _ = disp_to_depth(
-                outputs[("disp", 0)], args.min_depth, args.max_depth
-            )
-            pred_disp_np = pred_disp.cpu().numpy()[0, 0]  # [H,W]
-
-            # --- uncertainty (sigma) ---
-            if ("log_var", 0) not in outputs:
-                raise RuntimeError(
-                    "Model has no uncertainty head. "
-                    "Make sure it was trained with --use_uncertainty."
+            if use_mc_dropout:
+                # MC Dropout: N stochastic passes → variance of disp = uncertainty
+                samples = torch.stack(
+                    [depth_decoder(features)[("disp", 0)]
+                     for _ in range(args.mc_dropout_samples)], dim=0
+                )  # [N,1,1,H,W]
+                mean_disp_t = samples.mean(0)
+                sigma_t = samples.std(0)  # std as uncertainty proxy
+                pred_disp, _ = disp_to_depth(mean_disp_t, args.min_depth, args.max_depth)
+                pred_disp_np = pred_disp.cpu().numpy()[0, 0]
+                sigma_np_raw = sigma_t.cpu().numpy()[0, 0]
+            else:
+                outputs = depth_decoder(features)
+                pred_disp, _ = disp_to_depth(
+                    outputs[("disp", 0)], args.min_depth, args.max_depth
                 )
-            log_var_np = outputs[("log_var", 0)].cpu().numpy()[0, 0]  # [H,W]
+                pred_disp_np = pred_disp.cpu().numpy()[0, 0]
+                if ("log_var", 0) not in outputs:
+                    raise RuntimeError(
+                        "Model has no uncertainty head — use --use_uncertainty weights "
+                        "or pass --mc_dropout_samples N (e.g. 8) for MC Dropout."
+                    )
+                log_var_np = outputs[("log_var", 0)].cpu().numpy()[0, 0]
+                sigma_np_raw = np.exp(0.5 * log_var_np)
 
             # Resize predictions to GT resolution
             gt_h, gt_w = disp_gt.shape[:2]
             pred_disp_np = cv2.resize(pred_disp_np, (gt_w, gt_h))
-            log_var_np   = cv2.resize(log_var_np,   (gt_w, gt_h))
-            sigma_np     = np.exp(0.5 * log_var_np)   # std-dev (uncertainty proxy)
+            sigma_np = cv2.resize(sigma_np_raw, (gt_w, gt_h))
 
             pred_depth = 1.0 / np.maximum(pred_disp_np, 1e-12)
 
